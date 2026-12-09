@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   fakeHost,
   OPERATOR,
@@ -8,7 +8,11 @@ import {
   withVmHost,
   type TestServer,
 } from "./helpers";
-import type { Caller, VmService } from "../../src/backend/service";
+import {
+  waitTiming,
+  type Caller,
+  type VmService,
+} from "../../src/backend/service";
 
 const start = useTestServer();
 
@@ -358,6 +362,87 @@ describe("the verbs", () => {
     await expect(vms.list(runbooks.caller(), 2)).rejects.toMatchObject({
       code: "no-host-key",
     });
+    expect(server.execCalls.length).toBe(calls);
+  });
+});
+
+describe("waiting for a state (1.2.0)", () => {
+  const saved = { ...waitTiming };
+  beforeEach(() => {
+    waitTiming.pollMs = 5;
+    waitTiming.secondMs = 40;
+  });
+  afterEach(() => {
+    Object.assign(waitTiming, saved);
+  });
+
+  const shows = (server: TestServer) =>
+    server.execCalls.filter(
+      (call) => JSON.parse(String(call.options?.stdin)).verb === "show",
+    ).length;
+
+  it("reads the VM in the one call until it is in the state", async () => {
+    const fake = fakeHost();
+    const { server, runbooks, vms } = await bound({ fakes: { 1: fake } });
+    const before = shows(server);
+    setTimeout(() => {
+      fake.state.vms[1].state = "running";
+    }, 30);
+    const vm = await vms.show(runbooks.caller(), 1, "test-vm1", {
+      waitFor: "running",
+      waitSeconds: 5,
+    });
+    expect(vm).toMatchObject({ name: "test-vm1", state: "running" });
+    expect(shows(server) - before).toBeGreaterThan(2);
+  });
+
+  it("answers the VM as last read when the time is up, without an error", async () => {
+    const { server, runbooks, vms } = await bound();
+    const before = shows(server);
+    const vm = await vms.show(runbooks.caller(), 1, "test-vm1", {
+      waitFor: "running",
+      waitSeconds: 1,
+    });
+    expect(vm.state).toBe("off");
+    expect(shows(server) - before).toBeGreaterThan(2);
+  });
+
+  it("waits after a power action, and does not read again when it is there", async () => {
+    const { server, runbooks, vms } = await bound();
+    const caller = runbooks.caller({ ref: "runbook 12 step 5" });
+    const before = shows(server);
+    expect(
+      await vms.start(caller, 1, "test-vm1", { waitFor: "running" }),
+    ).toMatchObject({ name: "test-vm1", state: "running" });
+    expect(
+      await vms.stop(caller, 1, "test-vm1", { force: true, waitFor: "off" }),
+    ).toMatchObject({ state: "off" });
+    expect(shows(server)).toBe(before);
+    const record = (await server.call("GET", "/actions")).body;
+    expect(
+      record.slice(0, 2).map((line: { action: string }) => line.action),
+    ).toEqual(["stop", "start"]);
+  });
+
+  it("refuses a bad wait before calling the host", async () => {
+    const { server, runbooks, vms } = await bound();
+    const calls = server.execCalls.length;
+    for (const options of [
+      { waitFor: "flying" },
+      { waitFor: "other" },
+      { waitFor: "running", waitSeconds: 0 },
+      { waitFor: "running", waitSeconds: 541 },
+      { waitFor: "running", waitSeconds: 1.5 },
+      { waitSeconds: 10 },
+    ]) {
+      await expect(
+        vms.start(runbooks.caller(), 1, "test-vm1", options as never),
+        JSON.stringify(options),
+      ).rejects.toMatchObject({ code: "bad-request", status: 400 });
+      await expect(
+        vms.show(runbooks.caller(), 1, "test-vm1", options as never),
+      ).rejects.toMatchObject({ code: "bad-request" });
+    }
     expect(server.execCalls.length).toBe(calls);
   });
 });

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.7
+
+Still one build for Termix 26.11.0 (plugin API 1.13) and Termix 26.11.2 or later (plugin API 2.9).
+
+### Added
+
+- **Wait for a VM state in one call.** The VM service `haw.vms` is version 1.2.0: `show`, `start`, `resume`, `stop` and `restart` take `{ waitFor, waitSeconds }`. HAW does the action, then reads the VM every 2 seconds until it is in the state `waitFor` or `waitSeconds` (default 300, at most 540) are up, and answers the VM as last read. Under plugin API 2 a calling plugin's own token ends 30 seconds after its request, so a plugin like Runbooks can let HAW wait instead of reading the VM again and again itself. See [the VM service](docs/service.md#wait-for-a-state).
+
+### Security
+
+- **Termix API keys are refused again on Termix 26.12.0 and later.** Termix 26.12.0 tells a plugin process when a request came in on a Termix API key (`tmx_...`), and every HAW route answers such a request with 403, as on Termix 26.11.0. On Termix 26.11.2 and 26.11.3, which do not tell, a request with an admin's API key still reaches HAW's routes as that admin.
+
 ## 1.0.6
 
 ### Added

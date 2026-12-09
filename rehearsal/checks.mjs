@@ -464,7 +464,7 @@ async function main() {
   );
 
   await roles(vmHost);
-  await apiKey();
+  await apiKey(vmHost);
 }
 
 /** A viewer (haw.view only) and an operator (haw.operate only). */
@@ -634,8 +634,12 @@ async function roles(vmHost) {
   check("signed out GET /me: 401", r.status === 401, r.status, r.body);
 }
 
-/** A Termix API key is refused. */
-async function apiKey() {
+/**
+ * A Termix API key is refused: a read-only key (core lets it GET) and a
+ * full key on a POST. Termix 26.11.2 and 26.11.3 do not tell HAW about keys,
+ * so these fail there (known); 26.11.0 and 26.12.0 pass.
+ */
+async function apiKey(vmHost) {
   const me = await req("GET", "/users/me", { auth: admin });
   const userId = me.body.userId ?? me.body.id;
   let r = await req("POST", "/users/api-keys", {
@@ -663,6 +667,34 @@ async function apiKey() {
     r.status === 403,
     r.status,
     r.body,
+  );
+  r = await req("POST", "/users/api-keys", {
+    auth: admin,
+    body: { name: "haw-reh full key", userId, scopes: ["full"] },
+  });
+  const fullToken = r.body.token;
+  const fullId = r.body.id;
+  check(
+    "POST /users/api-keys full (admin)",
+    r.status === 201 && /^tmx_/.test(fullToken ?? ""),
+    r.status,
+    { id: fullId, prefix: fullToken?.slice(0, 8) },
+  );
+  r = await req("POST", `/plugin-api/haw/hosts/${vmHost}/refresh`, {
+    auth: { bearer: fullToken },
+  });
+  check(
+    "full API key POST /plugin-api/haw/hosts/<id>/refresh: 403",
+    r.status === 403,
+    r.status,
+    r.body,
+  );
+  r = await req("DELETE", `/users/api-keys/${fullId}`, { auth: admin });
+  check(
+    "DELETE /users/api-keys/<full id>",
+    r.status === 200 || r.status === 204,
+    r.status,
+    short(r.body, 120),
   );
   r = await req("DELETE", `/users/api-keys/${keyId}`, { auth: admin });
   check(

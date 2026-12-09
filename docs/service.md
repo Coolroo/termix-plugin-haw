@@ -1,7 +1,8 @@
 # The VM service, for other plugins
 
 HAW 1.0.3 provides the service `haw.vms`, version 1.0.0; HAW 1.0.6 provides
-version 1.1.0, which adds `resume`. Another plugin uses
+version 1.1.0, which adds `resume`; HAW 1.0.7 provides version 1.2.0, which
+adds [waiting for a state](#wait-for-a-state). Another plugin uses
 it to do VM actions for the person who uses that plugin: Runbooks runs a VM
 step when a person presses its button, for example. HAW checks that person's
 HAW role, runs `vmctl` exactly as its own tab does, and records the action
@@ -127,6 +128,39 @@ host. `name` is a VM's name, without wildcards.
 - The host's own limits apply to every call, as in the tab: the name pattern,
   the protect list and the ceilings.
 
+## Wait for a state
+
+Version 1.2.0 (HAW 1.0.7). `show`, `start`, `resume`, `stop` and `restart`
+take `{ waitFor, waitSeconds }` in their options. After the action, HAW reads
+the VM every 2 seconds until it is in the state `waitFor` or `waitSeconds`
+are up, inside the one call, and answers the VM as last read: its details
+(the shape `show` gives) when HAW read it again, else the action's `Vm`.
+
+```ts
+const vm = await vms.start(caller, host, "build-1", { waitFor: "running" });
+if (vm.state !== "running") {
+  // Not there in time: say the state the VM is in.
+}
+```
+
+- `waitFor` is a VM state: `running`, `off`, `paused`, `saved`, `starting`
+  or `stopping`. `waitSeconds` is a whole number from 1 to 540, 300 when
+  left out. Any other value, or `waitSeconds` alone, is `bad-request`
+  before HAW calls the host.
+- The time running out is not an error: compare the answer's `state` with
+  `waitFor`.
+- A read the host does not answer (`unreachable`, `timeout`, `no-reply`)
+  is tried again until the time is up. Any other refusal ends the call with
+  that error; the action ran already and is in the record.
+- Why: under plugin API 2 (Termix 26.11.2 and later), core ends the token of
+  your plugin's request 30 seconds after the request ends, so your plugin
+  can't keep calling `show` for long after a person pressed a button. A
+  call into HAW keeps its own token while it runs, so HAW can wait. The
+  540-second limit stays under core's 10 minutes for a call's token.
+- A wait can't be stopped from outside: ask for no more time than the
+  person should wait. HAW before 1.0.7 ignores the options and answers at
+  once, so check the answer's `state` either way. `me` gives HAW's version.
+
 ## Errors
 
 Every refusal is an `Error` with a `code`, the HTTP `status` the tab would
@@ -242,6 +276,12 @@ interface VmDetail extends Vm {
   drive: { name: string; sizeGB: number; freeGB: number } | null;
 }
 
+/** 1.2.0 (HAW 1.0.7). */
+interface WaitOptions {
+  waitFor?: "running" | "off" | "paused" | "saved" | "starting" | "stopping";
+  waitSeconds?: number;
+}
+
 interface Caller {
   plugin: string;
   key: string;
@@ -271,21 +311,37 @@ interface VmService {
     caller: Caller,
     host: number,
   ): Promise<Array<Vm & { consoleHostId: number | null }>>;
-  show(caller: Caller, host: number, name: string): Promise<VmDetail>;
-  start(caller: Caller, host: number, name: string): Promise<Vm>;
+  /** options: 1.2.0 (HAW 1.0.7). */
+  show(
+    caller: Caller,
+    host: number,
+    name: string,
+    options?: WaitOptions,
+  ): Promise<VmDetail>;
+  start(
+    caller: Caller,
+    host: number,
+    name: string,
+    options?: WaitOptions,
+  ): Promise<Vm>;
   /** 1.1.0 (HAW 1.0.6). */
-  resume?(caller: Caller, host: number, name: string): Promise<Vm>;
+  resume?(
+    caller: Caller,
+    host: number,
+    name: string,
+    options?: WaitOptions,
+  ): Promise<Vm>;
   stop(
     caller: Caller,
     host: number,
     name: string,
-    options?: { force?: boolean },
+    options?: { force?: boolean } & WaitOptions,
   ): Promise<Vm>;
   restart(
     caller: Caller,
     host: number,
     name: string,
-    options?: { force?: boolean },
+    options?: { force?: boolean } & WaitOptions,
   ): Promise<Vm>;
   consoleInfo(
     caller: Caller,

@@ -63,9 +63,16 @@ export function requireSignedIn(
   };
 }
 
-/** Whether the request came in on a core API key (tmx_...). */
+/**
+ * Whether the request came in on a core API key (tmx_...). Core sets
+ * req.apiKeyId on Termix 26.11.0 (plugin API 1) and again from Termix
+ * 26.12.0 (plugin API 2); Termix 26.11.2 and 26.11.3 never set it. The same
+ * test as the SDK's viaApiKey(), which HAW does not import: SDK 1.0.22 on
+ * Termix 26.11.0 has no such export.
+ */
 function isApiKey(req: Request): boolean {
-  return Boolean((req as Request & { apiKeyId?: unknown }).apiKeyId);
+  const id = (req as Request & { apiKeyId?: unknown }).apiKeyId;
+  return typeof id === "string" && id !== "";
 }
 
 /** 403 with `message` for a request on a core API key. */
