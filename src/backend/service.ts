@@ -1,5 +1,5 @@
 /**
- * The service haw.vms 1.1.0, for other plugins (docs/service.md): VM actions
+ * The service haw.vms 1.2.0, for other plugins (docs/service.md): VM actions
  * for a person, the way the tab does them.
  *
  * Core checks the "haw.view" permission for the acting user before every
@@ -14,6 +14,11 @@
  * key (callers.ts), and the plugin must be on the admin's allow-list. A
  * caller marked `agent` (a read for an agent token, as the person who made
  * it) may only list hosts and VMs.
+ *
+ * 1.2.0: `waitFor` lets the caller wait for a VM state inside the one call.
+ * Under plugin API 2 a consumer's own token ends 30 s after its request, so
+ * a consumer can not keep reading the VM itself for long; a call into HAW
+ * keeps its token while it runs (core's 10-minute token), so HAW waits.
  */
 
 import type { PluginContext } from "@termix-ssh/plugin-sdk/backend";
@@ -25,6 +30,7 @@ import { CallerError, type Callers } from "./callers.js";
 import { currentRole } from "./role.js";
 import {
   ProtocolError,
+  VM_STATES,
   takesForce,
   toConsole,
   toInfo,
@@ -34,6 +40,7 @@ import {
   type PowerVerb,
   type Vm,
   type VmDetail,
+  type VmState,
 } from "../shared/protocol.js";
 import { canOperate, canView, type Role } from "../shared/roles.js";
 import type { InterfaceId } from "../shared/interfaces.js";
@@ -53,6 +60,26 @@ export interface Caller {
   agent?: boolean;
 }
 
+/**
+ * 1.2.0: wait in the call until the VM is in `waitFor`, reading it every
+ * 2 seconds, for at most `waitSeconds` (default 300, at most 540: under
+ * core's 10-minute call token). The answer is the VM as last read: compare
+ * its state with `waitFor` to know whether it got there.
+ */
+export interface WaitOptions {
+  waitFor?: VmState;
+  waitSeconds?: number;
+}
+
+export const DEFAULT_WAIT_SECONDS = 300;
+export const MAX_WAIT_SECONDS = 540;
+
+/** How long a wait is. Tests make it short; nothing else changes it. */
+export const waitTiming = { pollMs: 2000, secondMs: 1000 };
+
+/** Reads that may work if asked again: the host or vmctl did not answer. */
+const PASSING_CODES = new Set(["unreachable", "timeout", "no-reply"]);
+
 export interface ServiceHost {
   /** The Termix host id: what every other call takes as `host`. */
   hostId: number;
@@ -70,21 +97,36 @@ export interface VmService {
   hosts(caller: Caller): Promise<ServiceHost[]>;
   info(caller: Caller, host: number): Promise<HostInfo>;
   list(caller: Caller, host: number): Promise<VmView[]>;
-  show(caller: Caller, host: number, name: string): Promise<VmDetail>;
-  start(caller: Caller, host: number, name: string): Promise<Vm>;
+  show(
+    caller: Caller,
+    host: number,
+    name: string,
+    options?: WaitOptions,
+  ): Promise<VmDetail>;
+  start(
+    caller: Caller,
+    host: number,
+    name: string,
+    options?: WaitOptions,
+  ): Promise<Vm>;
   /** 1.1.0: a paused VM runs on. The host's verbs list "resume" when it can. */
-  resume(caller: Caller, host: number, name: string): Promise<Vm>;
+  resume(
+    caller: Caller,
+    host: number,
+    name: string,
+    options?: WaitOptions,
+  ): Promise<Vm>;
   stop(
     caller: Caller,
     host: number,
     name: string,
-    options?: { force?: boolean },
+    options?: { force?: boolean } & WaitOptions,
   ): Promise<Vm>;
   restart(
     caller: Caller,
     host: number,
     name: string,
-    options?: { force?: boolean },
+    options?: { force?: boolean } & WaitOptions,
   ): Promise<Vm>;
   consoleInfo(
     caller: Caller,
@@ -212,6 +254,76 @@ export function createVmService(
     return name;
   }
 
+  /** A wait the caller asked for, checked before anything runs; or null. */
+  function waitSpec(
+    options: WaitOptions | undefined,
+  ): { target: VmState; seconds: number } | null {
+    const { waitFor, waitSeconds } = options ?? {};
+    if (waitFor === undefined) {
+      if (waitSeconds !== undefined) {
+        throw new VmServiceError(
+          "waitSeconds needs waitFor",
+          "bad-request",
+          400,
+        );
+      }
+      return null;
+    }
+    if (
+      waitFor === "other" ||
+      !(VM_STATES as readonly unknown[]).includes(waitFor)
+    ) {
+      throw new VmServiceError(
+        `waitFor is one of ${VM_STATES.filter((x) => x !== "other").join(", ")}`,
+        "bad-request",
+        400,
+      );
+    }
+    const seconds = waitSeconds ?? DEFAULT_WAIT_SECONDS;
+    if (
+      !Number.isInteger(seconds) ||
+      seconds < 1 ||
+      seconds > MAX_WAIT_SECONDS
+    ) {
+      throw new VmServiceError(
+        `waitSeconds is a whole number from 1 to ${MAX_WAIT_SECONDS}`,
+        "bad-request",
+        400,
+      );
+    }
+    return { target: waitFor, seconds };
+  }
+
+  /**
+   * Reads the VM every waitTiming.pollMs until it is in the wanted state or
+   * the time is up, and answers the VM as last read. A read the host did not
+   * answer is tried again; any other refusal ends the wait with that error.
+   */
+  async function waitUntil<T extends Vm>(
+    row: VmHostRow,
+    name: string,
+    first: T,
+    wait: { target: VmState; seconds: number } | null,
+  ): Promise<T | VmDetail> {
+    let vm: T | VmDetail = first;
+    if (!wait) return vm;
+    const deadline = Date.now() + wait.seconds * waitTiming.secondMs;
+    while (vm.state !== wait.target) {
+      const left = deadline - Date.now();
+      if (left <= 0) break;
+      await new Promise((done) =>
+        setTimeout(done, Math.min(waitTiming.pollMs, left)),
+      );
+      const result = await vmctl(row.hostId, row.interface, "show", { name });
+      if (!result.ok) {
+        if (PASSING_CODES.has(result.code)) continue;
+        refuse(result);
+      }
+      vm = checked(() => toVmDetail((result.result as { vm?: unknown })?.vm));
+    }
+    return vm;
+  }
+
   /** What the audit line says about the caller, never more than that. */
   const viaText = (who: Pick<Checked, "plugin" | "ref" | "agent">) =>
     `via ${who.plugin}${who.agent ? " (agent token)" : ""}${who.ref ? `: ${who.ref}` : ""}`.slice(
@@ -306,12 +418,13 @@ export function createVmService(
     caller: Caller,
     host: number,
     name: string,
-    options?: { force?: boolean },
+    options?: { force?: boolean } & WaitOptions,
   ): Promise<Vm> {
     return serve(verb, caller, async (who) => {
       await need(canOperate, "start or stop VMs");
       const row = await vmHost(host);
       const vm = vmName(name);
+      const wait = waitSpec(options);
       const force = options?.force;
       if (force !== undefined && typeof force !== "boolean") {
         throw new VmServiceError(
@@ -323,7 +436,7 @@ export function createVmService(
       const args = takesForce(verb)
         ? { name: vm, force: force === true }
         : { name: vm };
-      return act(
+      const after = await act(
         who,
         row,
         verb,
@@ -333,6 +446,7 @@ export function createVmService(
           explainVerb(verb, await vmctl(row.hostId, row.interface, verb, args)),
         (result) => toVmList({ vms: [(result as { vm?: unknown })?.vm] })[0],
       );
+      return waitUntil(row, vm, after, wait);
     });
   }
 
@@ -394,21 +508,26 @@ export function createVmService(
         }));
       }),
 
-    show: (caller, host, name) =>
+    show: (caller, host, name, options) =>
       serve("show", caller, async () => {
         await need(canView, "see VMs");
         const row = await vmHost(host);
+        const vm = vmName(name);
+        const wait = waitSpec(options);
         const result = await vmctl(row.hostId, row.interface, "show", {
-          name: vmName(name),
+          name: vm,
         });
         if (!result.ok) refuse(result);
-        return checked(() =>
+        const first = checked(() =>
           toVmDetail((result.result as { vm?: unknown })?.vm),
         );
+        return (await waitUntil(row, vm, first, wait)) as VmDetail;
       }),
 
-    start: (caller, host, name) => power("start", caller, host, name),
-    resume: (caller, host, name) => power("resume", caller, host, name),
+    start: (caller, host, name, options) =>
+      power("start", caller, host, name, options),
+    resume: (caller, host, name, options) =>
+      power("resume", caller, host, name, options),
     stop: (caller, host, name, options) =>
       power("stop", caller, host, name, options),
     restart: (caller, host, name, options) =>
