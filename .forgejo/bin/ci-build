@@ -1,0 +1,145 @@
+#!/bin/bash
+# ci-build: run a CI suite that needs a toolchain or the network (Go modules, npm
+# packages) as one build on the agents' BuildKit of the runner's own machine (board T-363),
+# the way ci-cargo runs cargo. The job image ci/job has Node and no Go, and a job reaches
+# only Forgejo, the registry and (label rust) this BuildKit; a BuildKit build reaches the
+# internet. The suite runs in a pinned image, on the checkout, with cache mounts that the
+# next run finds warm; the job gets its output and its exit code.
+#
+#   .forgejo/bin/ci-build [options] <dir> -- <command...>
+#     --image <ref>     the suite's image: registry:5443/<path>:<tag>@sha256:<digest>
+#     --file <path>     or a Dockerfile (relative to <dir>) with a stage named `ci`; every
+#                       FROM in it is pinned the same way (or scratch, or an earlier stage)
+#     --cache <path>    a cache mount at this absolute path in the image (repeat it), for
+#                       example /root/go/pkg/mod; its id: ci-build-<project>-<path>
+#     --workdir <path>  where the checkout is mounted (default /src)
+#     --project <name>  the cache ids' project (default: the repo's name)
+#     --name <what>     the build's name after the repo and run (default: the command)
+#     --print-dockerfile  print the Dockerfile and stop (no BuildKit, no environment)
+#   One word after -- is a bash script (`go vet ./... && go test ./...`); more words are
+#   one command, quoted as given. It runs with bash in the image (bash must be there),
+#   CI=true, in the work folder; its writes to the checkout are thrown away.
+#
+# The job runs on a runner with the label `rust` (roles/ci_runner): only its environment
+# gives CI_BUILDKIT_NAME and CI_BUILDKIT_PORT (the front, through the job's gate) and
+# CI_IDENTITY_DIR (the CI identity, read-only: host.crt, host.key, home-ca.crt). The suite
+# always runs (the build arg CI_BUILD_RUN changes each time): ci-cache decides what to skip.
+#
+# Exit: the command's exit code; 2 a mistake in the arguments or an image that is not
+# pinned; 3 the build itself failed (the front does not answer, the image; its log above).
+# Copied into each repo that needs it by home-server's stacks/ci/bin/ci-templates-sync
+# (--build); change it there, never in a repo.
+set -uo pipefail
+die() { echo "ci-build: $*" >&2; exit "${2:-2}"; }
+usage() { sed -n '8,24p' "$0" >&2; exit 2; }
+PIN='^registry:5443/[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$'
+image="" file="" workdir=/src project="" what="" print="" caches=()
+while (( $# )); do
+  case $1 in
+    --image) image=${2:-}; shift ;;
+    --file) file=${2:-}; shift ;;
+    --cache) caches+=("${2:-}"); shift ;;
+    --workdir) workdir=${2:-}; shift ;;
+    --project) project=${2:-}; shift ;;
+    --name) what=${2:-}; shift ;;
+    --print-dockerfile) print=1 ;;
+    -h|--help) usage ;;
+    -*) die "unknown option $1" ;;
+    *) break ;;
+  esac
+  shift || die "a value is missing"
+done
+(( $# >= 3 )) && [[ $2 == -- ]] || usage
+dir=$1; shift 2
+[[ -d $dir ]] || die "$dir: no folder"
+[[ -n $image || -n $file ]] && [[ -z $image || -z $file ]] || die "give --image or --file, one of them"
+[[ $workdir =~ ^/[A-Za-z0-9._/-]+$ ]] || die "--workdir: an absolute path, plain characters"
+for c in "${caches[@]}"; do [[ $c =~ ^/[A-Za-z0-9._/-]+$ ]] || die "--cache: an absolute path, plain characters ($c)"; done
+[[ -n $project ]] || project=$(basename "${GITHUB_REPOSITORY:-$(cd "$dir" && pwd)}")
+project=$(printf '%s' "$project" | tr 'A-Z' 'a-z')
+[[ $project =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "--project: lowercase letters, digits, . _ -"
+if (( $# == 1 )); then script=$1; else script=$(printf '%q ' "$@"); fi
+[[ -n ${script// } ]] || die "no command after --"
+
+# The image or the repo's Dockerfile: every base pinned by tag and digest.
+if [[ -n $image ]]; then
+  [[ $image =~ $PIN ]] || die "--image: registry:5443/<path>:<tag>@sha256:<digest> ($image)"
+  base="FROM $image AS ci"
+else
+  [[ -f $dir/$file ]] || die "--file: no $dir/$file"
+  stages=() bad=""
+  while read -r kw ref rest; do
+    [[ ${kw^^} == FROM ]] || continue
+    while [[ $ref == --* ]]; do read -r ref rest <<< "$rest"; done
+    if [[ $ref == scratch || $ref =~ $PIN ]] || printf '%s\n' "${stages[@]}" | grep -qxi -- "$ref"; then :; else bad+=" $ref"; fi
+    [[ ${rest,,} =~ ^as[[:space:]]+([A-Za-z0-9_.-]+) ]] && stages+=("${BASH_REMATCH[1]}")
+  done < "$dir/$file"
+  [[ -z $bad ]] || die "$file: an image not pinned as registry:5443/<path>:<tag>@sha256:<digest>:$bad"
+  printf '%s\n' "${stages[@]}" | grep -qx ci || die "$file: no stage named ci"
+  base=$(cat "$dir/$file")
+fi
+
+mounts="--mount=type=bind,target=$workdir,rw"
+for c in "${caches[@]}"; do
+  id=$(printf '%s' "$c" | tr '/' '-' | sed 's/^-//; s/[^A-Za-z0-9._-]/_/g')
+  mounts+=" --mount=type=cache,id=ci-build-$project-$id,target=$c"
+done
+dockerfile() {
+  printf '%s\n' "$base"
+  cat <<EOF
+
+# ci-build (home-server's stacks/ci/templates): the suite, then only its exit code out.
+FROM ci AS ci-build-run
+WORKDIR $workdir
+ENV CI=true
+ARG CI_BUILD_RUN
+ARG CI_BUILD_SCRIPT
+RUN $mounts \\
+    mkdir -p /ci-build-out && if command -v bash >/dev/null; then bash -c "\$CI_BUILD_SCRIPT"; echo \$? > /ci-build-out/exit-code; \\
+    else echo "ci-build: no bash in the image"; echo 127 > /ci-build-out/exit-code; fi
+FROM scratch
+COPY --from=ci-build-run /ci-build-out/ /
+EOF
+}
+if [[ -n $print ]]; then dockerfile; exit 0; fi
+
+for v in CI_BUILDKIT_NAME CI_BUILDKIT_PORT CI_IDENTITY_DIR; do
+  [[ -n ${!v:-} ]] || die "no $v: this job must run on a runner with the label rust" 3
+done
+id=$CI_IDENTITY_DIR
+for f in host.crt host.key home-ca.crt; do [[ -r $id/$f ]] || die "cannot read $id/$f" 3; done
+
+w=$(mktemp -d)
+trap 'rm -rf "$w"' EXIT
+dockerfile > "$w/Dockerfile"
+# The context is the whole checkout but .git (the suite reads files, not history). Never
+# the repo's .dockerignore: it is for the image, and leaves out files that tests read
+# (oci-hub's web/dist/.keep, which go:embed needs).
+echo ".git" > "$w/Dockerfile.dockerignore"
+
+export DOCKER_CONFIG=$w/docker BUILDX_CONFIG=$w/buildx
+docker buildx create --name ci-farm --driver remote \
+  --driver-opt "cacert=$id/home-ca.crt,cert=$id/host.crt,key=$id/host.key,servername=$CI_BUILDKIT_NAME" \
+  "tcp://$CI_BUILDKIT_NAME:$CI_BUILDKIT_PORT" >/dev/null || die "buildx could not make the builder" 3
+
+# The build's name (T-395): `<repo> <workflow> #<run number> · <what>`, plain words, at
+# most 100 characters.
+word() { printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9 ._-' | cut -c "1-$2"; }
+[[ -n $what ]] || what=$script
+bname="$(word "${GITHUB_REPOSITORY##*/}" 32) $(word "${GITHUB_WORKFLOW:-ci}" 24) #$(word "${GITHUB_RUN_NUMBER:-0}" 10) · $(word "$what" 24)"
+[[ -n ${GITHUB_REPOSITORY:-} ]] || bname="$(word "$project" 32)$bname"
+echo "ci-build: project $project, image ${image:-$file}: $script" >&2
+
+t0=$(date +%s)
+docker buildx build --builder ci-farm --progress=plain \
+  --build-arg CI_BUILD_RUN="$(date +%s)-$RANDOM$RANDOM" --build-arg CI_BUILD_SCRIPT="$script" \
+  --build-arg BUILDKIT_BUILD_NAME="$bname" \
+  -f "$w/Dockerfile" --output "type=tar,dest=$w/out.tar" "$dir" 2>&1 \
+  | tee "$w/build.log" | sed -n 's/^#[0-9]* [0-9.]* //p' | grep -v '^\(sha256:\|exporting\|DONE\|CACHED\|transferring\)' || true
+[[ -s $w/out.tar ]] || { tail -n 40 "$w/build.log" >&2; die "the build failed (BuildKit's last lines above)" 3; }
+mkdir -p "$w/out" && tar -xf "$w/out.tar" -C "$w/out" || die "the build's output is not a tar" 3
+[[ -s $w/out/exit-code ]] || die "no exit code in the build's output" 3
+code=$(cat "$w/out/exit-code")
+[[ $code =~ ^[0-9]+$ ]] || die "exit code '$code'" 3
+echo "ci-build: exited $code after $(( $(date +%s) - t0 )) s" >&2
+exit "$code"

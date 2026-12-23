@@ -1,0 +1,60 @@
+#!/bin/bash
+# ci-cache: skip a CI suite that already passed on the same inputs (home-server board T-361;
+# owner, 2026-12-16). A job step runs its suite through it:
+#
+#   .forgejo/bin/ci-cache run <suite> <input pattern>... -- <command>...
+#   .forgejo/bin/ci-cache key <suite> <input pattern>...       print the key only
+#
+# The inputs: every tracked file that a pattern matches (a shell pattern on the whole path,
+# * across folders, as plan.yml's), the suite's own test scripts included. The key: sha256 of
+# the suite's name, `git ls-tree` of those files at HEAD (each file's blob id), the job
+# image (CI_JOB_IMAGE, which the runner gives: a digest-pinned image) and CI_CACHE_EXTRA
+# (more image digests the suite uses, one string). The same inputs give the same key on
+# any branch or commit.
+#
+# run: a pass stamp for the key → print "ci-cache: cached pass <key12>" and exit 0 without
+# running. No stamp → run the command; exit 0 → write the stamp; any other exit → no stamp
+# (a failure is never cached), and its exit code. The stamps: CI_RESULTS_DIR/<repo>/<key>
+# (the runner mounts a volume of its own Docker there, roles/ci_runner); without the
+# folder, the command always runs. CI_CACHE=off runs it always too, reads and writes no stamp,
+# and says so ("ci-cache: CI_CACHE=off"): a workflow's manual run with `full` sets it (BUG-128).
+#
+# Copied into each repo by home-server's stacks/ci/bin/ci-templates-sync; change it there.
+set -uo pipefail
+die() { echo "ci-cache: $*" >&2; exit 2; }
+cmd=${1:-}; shift || true
+[[ $cmd == run || $cmd == key ]] || die "usage: ci-cache run <suite> <pattern>... -- <command>... | ci-cache key <suite> <pattern>..."
+suite=${1:-}; shift || true
+[[ $suite =~ ^[A-Za-z0-9_.-]+$ ]] || die "a suite name: letters, digits, . _ -"
+pats=()
+while (( $# )) && [[ $1 != -- ]]; do pats+=("$1"); shift; done
+(( ${#pats[@]} )) || die "no input pattern for $suite"
+if [[ $cmd == run ]]; then
+  [[ ${1:-} == -- ]] || die "run needs -- <command>"
+  shift; (( $# )) || die "no command after --"
+fi
+git rev-parse --verify -q HEAD >/dev/null || die "not in a git checkout"
+
+key=$({
+  printf 'suite %s\nimage %s\nextra %s\n' "$suite" "${CI_JOB_IMAGE:-}" "${CI_CACHE_EXTRA:-}"
+  git ls-files -z | while IFS= read -r -d '' f; do
+    for p in "${pats[@]}"; do [[ $f == $p ]] && { printf '%s\0' "$f"; break; }; done
+  done | xargs -0 -r git ls-tree HEAD --
+} | sha256sum | cut -c1-64)
+[[ $cmd == key ]] && { echo "$key"; exit 0; }
+
+repo=${GITHUB_REPOSITORY:-$(basename "$(git rev-parse --show-toplevel)")}
+dir=${CI_RESULTS_DIR:-/ci-results}/${repo//\//_}
+stamp=$dir/$key
+if [[ ${CI_CACHE:-on} == off ]]; then
+  echo "ci-cache: CI_CACHE=off: $suite runs, no stamp read or written (${key:0:12})"
+elif [[ -f $stamp ]]; then
+  echo "ci-cache: cached pass ${key:0:12} ($suite; passed at $(head -n 1 "$stamp"))"
+  exit 0
+fi
+"$@"; rc=$?
+if (( rc == 0 )) && [[ -d ${CI_RESULTS_DIR:-/ci-results} && ${CI_CACHE:-on} != off ]]; then
+  mkdir -p "$dir" && printf '%s %s\n' "$(git rev-parse --short HEAD)" "$(date -u +%FT%TZ)" > "$stamp.$$" && mv -f "$stamp.$$" "$stamp" \
+    && echo "ci-cache: pass stamped ${key:0:12} ($suite)"
+fi
+exit "$rc"

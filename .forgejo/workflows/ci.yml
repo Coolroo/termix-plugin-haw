@@ -1,0 +1,70 @@
+# The plugin's CI on Forgejo Actions (home-server board T-363, the CI plan's phase 3a): the
+# README's development checks, as one build on theta's agents BuildKit
+# (.forgejo/bin/ci-build, label rust): the job image can not reach npm.
+#   plugin   npm ci, the type check, the tests, the build and termix-plugin validate, in
+#            the pinned Node image
+# GitHub keeps .github/workflows; Forgejo reads only this folder while it exists.
+# The suite runs through .forgejo/bin/ci-cache: one that passed on the same inputs (its
+# files, the job image and CI_CACHE_EXTRA, the Node image) is skipped ("cached pass
+# <key12>"). plan.yml, ci-cache and ci-build are copies of home-server's
+# stacks/ci/templates (stacks/ci/bin/ci-templates-sync --build writes them, and `--check`
+# tests them): change them there, never here.
+on:
+  push:
+    branches: ['main', 'T-*', 'BUG-*', 'f-*']
+  pull_request:
+  # A run by hand (Actions > this workflow > Run workflow): every suite runs (plan.yml);
+  # `full` also turns the result cache off, so no suite is a "cached pass" (BUG-128).
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Full run: no cached pass (CI_CACHE=off)"
+        type: boolean
+        default: false
+
+# A new push to the same branch cancels the older run: only the newest commit counts.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # .forgejo/bin/ci-cache reads it: off runs every suite and writes no stamp. format() makes
+  # the input a string whether Forgejo gives it as "true" or true.
+  CI_CACHE: ${{ format('{0}', github.event.inputs.full) == 'true' && 'off' || 'on' }}
+  # Node 24 (.nvmrc), the registry's pinned image.
+  NODE_IMAGE: registry:5443/docker.io/library/node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
+
+jobs:
+  plan:
+    uses: ./.forgejo/workflows/plan.yml
+    with:
+      suites: |
+        plugin: src/* tests/* vmctl/* tools/* locales/* migrations/* manifest.json package.json package-lock.json .npmrc tsconfig.json vitest.config.ts .forgejo/*
+
+  plugin:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.suites), 'plugin')
+    runs-on: rust
+    timeout-minutes: 45
+    steps:
+      - name: Check out (plain git, the job token)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          URL="${CI_FORGEJO_URL:-$SERVER}/$REPO.git"
+          git init -q . && git remote add origin "$URL"
+          git -c http.extraHeader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch -q --depth 1 origin "$SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: npm ci, typecheck, test, build, validate (ci-build, the Node image)
+        shell: bash
+        env:
+          CI_CACHE_EXTRA: ${{ env.NODE_IMAGE }}
+        run: |
+          .forgejo/bin/ci-cache run plugin 'src/*' 'tests/*' 'vmctl/*' 'tools/*' 'locales/*' 'migrations/*' manifest.json package.json package-lock.json .npmrc tsconfig.json vitest.config.ts '.forgejo/bin/*' -- \
+            .forgejo/bin/ci-build --image "$NODE_IMAGE" --cache /root/.npm --name "npm typecheck, test" . -- \
+            'export npm_config_update_notifier=false; npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build && npm run validate'

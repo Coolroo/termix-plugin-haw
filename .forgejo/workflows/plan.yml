@@ -1,0 +1,109 @@
+# plan.yml: the first job of every CI run (the plan's "Common shape", T-354/T-355).
+# It reads which files the push or pull request changed and says which suites must
+# run. The caller (a project's .forgejo/workflows/ci.yml, see examples/ci.yml) lists
+# its suites; each suite job then checks the list:
+#
+#   jobs:
+#     plan:
+#       uses: ./.forgejo/workflows/plan.yml
+#       with:
+#         suites: |
+#           node: stacks/*.mjs host/*.mjs
+#           shell: host/sbin/* stacks/*.sh
+#     node:
+#       needs: plan
+#       if: contains(fromJSON(needs.plan.outputs.suites), 'node')
+#
+# A suite line is `<name>: <pattern> [<pattern>...]`. A pattern is a shell pattern
+# matched against the whole path, and * also matches across folders (stacks/*.mjs is
+# every .mjs file under stacks/). When the changed files can not be found (the first
+# push of a branch with no common commit, a shallow history), every suite runs. A run
+# by hand (workflow_dispatch, Forgejo's "Run workflow") runs every suite too (BUG-128).
+#
+# Plain `run:` steps only (the plan's job sandbox page), the checkout too: plain git
+# with the job's token, which reads this repo only. Every repo on our Forgejo is
+# private (app.ini FORCE_PRIVATE), and Forgejo 17 lets a job use an action or a
+# reusable workflow from another repo only when that repo is public. So a project
+# keeps a copy of this file in its own .forgejo/workflows (T-355 status page).
+# Not run yet: the first runner comes in phase 1.
+on:
+  workflow_call:
+    inputs:
+      suites:
+        description: "One suite a line: <name>: <pattern> [<pattern>...]"
+        type: string
+        required: true
+      runs-on:
+        description: "The runner label for this job"
+        type: string
+        default: light
+    outputs:
+      suites:
+        description: "A JSON list of the suite names the change touches"
+        value: ${{ jobs.plan.outputs.suites }}
+      base:
+        description: "The commit the change was compared with (empty: none, every suite runs)"
+        value: ${{ jobs.plan.outputs.base }}
+
+jobs:
+  plan:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
+    outputs:
+      suites: ${{ steps.diff.outputs.suites }}
+      base: ${{ steps.diff.outputs.base }}
+    steps:
+      - name: Check out (plain git, the job token, every branch for the compare)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          # Forgejo at the name the runner gives (CI_FORGEJO_URL, through the job's gate);
+          # the server URL (ROOT_URL, the public name behind the edge) only without it.
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          URL="${CI_FORGEJO_URL:-$SERVER}/$REPO.git"
+          auth="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git init -q .
+          git remote add origin "$URL"
+          git -c http.extraHeader="$auth" fetch -q --no-tags origin "+refs/heads/*:refs/remotes/origin/*" "$SHA"
+          git checkout -q --detach "$SHA"
+      - id: diff
+        shell: bash
+        env:
+          SUITES: ${{ inputs.suites }}
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          zero=0000000000000000000000000000000000000000
+          # The commit to compare with: the pull request's base, else the commit before
+          # the push, else (a new branch) where it left the default branch.
+          base=${BASE:-${BEFORE:-}}
+          if [[ -z $base || $base == "$zero" ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base=$(git merge-base HEAD "origin/$DEFAULT" 2>/dev/null || true)
+          fi
+          # The first push of the default branch, or a run by hand: nothing to compare with.
+          [[ $base != "$(git rev-parse HEAD)" && $EVENT != workflow_dispatch ]] || base=""
+          all=""
+          if [[ -n $base ]]; then git diff --name-only "$base" HEAD > "$RUNNER_TEMP/changed"
+          else all=1; : > "$RUNNER_TEMP/changed"; fi
+          list=""
+          while IFS= read -r line; do
+            [[ $line =~ ^[[:space:]]*([A-Za-z0-9_-]+):[[:space:]]*(.*)$ ]] || continue
+            name=${BASH_REMATCH[1]} hit=$all
+            set -f
+            for p in ${BASH_REMATCH[2]}; do
+              [[ -z $hit ]] || break
+              while IFS= read -r f; do [[ $f == $p ]] && { hit=1; break; }; done < "$RUNNER_TEMP/changed"
+            done
+            set +f
+            [[ -z $hit ]] || list+="${list:+,}\"$name\""
+          done <<< "$SUITES"
+          echo "suites=[$list]" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "compared with: ${base:-nothing (every suite runs)}; changed files: $(wc -l < "$RUNNER_TEMP/changed"); suites: [$list]"
