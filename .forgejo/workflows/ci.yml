@@ -2,10 +2,10 @@
 # README's development checks, as one build on theta's agents BuildKit
 # (.forgejo/bin/ci-build, label rust): the job image can not reach npm.
 #   plugin   npm ci, the type check, the tests, the build and termix-plugin validate, in
-#            the pinned Node image
+#            the pinned Node image with node-gyp's tools (.forgejo/ci.Dockerfile)
 # GitHub keeps .github/workflows; Forgejo reads only this folder while it exists.
 # The suite runs through .forgejo/bin/ci-cache: one that passed on the same inputs (its
-# files, the job image and CI_CACHE_EXTRA, the Node image) is skipped ("cached pass
+# files, the job image; the Node image is in ci.Dockerfile) is skipped ("cached pass
 # <key12>"). plan.yml, ci-cache and ci-build are copies of home-server's
 # stacks/ci/templates (stacks/ci/bin/ci-templates-sync --build writes them, and `--check`
 # tests them): change them there, never here.
@@ -31,8 +31,6 @@ env:
   # .forgejo/bin/ci-cache reads it: off runs every suite and writes no stamp. format() makes
   # the input a string whether Forgejo gives it as "true" or true.
   CI_CACHE: ${{ format('{0}', github.event.inputs.full) == 'true' && 'off' || 'on' }}
-  # Node 24 (.nvmrc), the registry's pinned image.
-  NODE_IMAGE: registry:5443/docker.io/library/node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
 
 jobs:
   plan:
@@ -60,11 +58,9 @@ jobs:
           git init -q . && git remote add origin "$URL"
           git -c http.extraHeader="Authorization: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch -q --depth 1 origin "$SHA"
           git checkout -q --detach FETCH_HEAD
-      - name: npm ci, typecheck, test, build, validate (ci-build, the Node image)
+      - name: npm ci, typecheck, test, build, validate (ci-build, .forgejo/ci.Dockerfile)
         shell: bash
-        env:
-          CI_CACHE_EXTRA: ${{ env.NODE_IMAGE }}
         run: |
-          .forgejo/bin/ci-cache run plugin 'src/*' 'tests/*' 'vmctl/*' 'tools/*' 'locales/*' 'migrations/*' manifest.json package.json package-lock.json .npmrc tsconfig.json vitest.config.ts '.forgejo/bin/*' -- \
-            .forgejo/bin/ci-build --image "$NODE_IMAGE" --cache /root/.npm --name "npm typecheck, test" . -- \
+          .forgejo/bin/ci-cache run plugin 'src/*' 'tests/*' 'vmctl/*' 'tools/*' 'locales/*' 'migrations/*' manifest.json package.json package-lock.json .npmrc tsconfig.json vitest.config.ts '.forgejo/bin/*' .forgejo/ci.Dockerfile -- \
+            .forgejo/bin/ci-build --file .forgejo/ci.Dockerfile --cache /root/.npm --name "npm typecheck, test" . -- \
             'export npm_config_update_notifier=false; npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build && npm run validate'
